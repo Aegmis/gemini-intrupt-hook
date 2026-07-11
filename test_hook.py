@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""
+Smoke-test the hook locally without calling the real intrupt API.
+Feeds mock payloads into hook.py and inspects the decision it emits.
+
+Gemini's BeforeTool hook signals a block via stdout JSON
+({"decision": "deny", ...}) with exit code 0 — NOT via a non-zero exit —
+so gating is detected by parsing stdout, not the return code.
+
+Usage:
+  python test_hook.py
+"""
+
+import json
+import subprocess
+import sys
+import os
+
+HOOK = os.path.join(os.path.dirname(__file__), "hook.py")
+
+# Minimal env so the hook runs without real creds. The base URL points at a
+# dead port so any gated call fails closed (deny) instead of hitting a real API.
+BASE_ENV = {
+    **os.environ,
+    "AEGMIS_BASE_URL": "http://127.0.0.1:19999",   # nothing listening → connection refused
+    "AEGMIS_API_KEY":  "test_key",
+    "AEGMIS_GATED_TOOLS": "run_shell_command,write_file,replace",
+}
+
+CASES = [
+    # (description, payload, expect_gated)
+    ("run_shell_command — git push (gated)",
+     {"tool_name": "run_shell_command", "tool_input": {"command": "git push origin main"}},
+     True),
+    ("run_shell_command — ls (allowed)",
+     {"tool_name": "run_shell_command", "tool_input": {"command": "ls -la"}},
+     False),
+    ("run_shell_command — rm -rf ~ (catastrophic, gated)",
+     {"tool_name": "run_shell_command", "tool_input": {"command": "rm -rf ~"}},
+     True),
+    ("run_shell_command — rm file (routine, allowed)",
+     {"tool_name": "run_shell_command", "tool_input": {"command": "rm notes.txt"}},
+     False),
+    ("run_shell_command — git status (allowed)",
+     {"tool_name": "run_shell_command", "tool_input": {"command": "git status"}},
+     False),
+    ("write_file — any file (gated)",
+     {"tool_name": "write_file", "tool_input": {"file_path": "/etc/hosts", "content": "..."}},
+     True),
+    ("replace — source file (gated)",
+     {"tool_name": "replace", "tool_input": {"file_path": "src/main.py", "old_string": "a", "new_string": "b"}},
+     True),
+    ("read_file — not gated",
+     {"tool_name": "read_file", "tool_input": {"file_path": "README.md"}},
+     False),
+    ("run_shell_command — deploy (gated)",
+     {"tool_name": "run_shell_command", "tool_input": {"command": "npm run deploy"}},
+     True),
+    ("run_shell_command — sudo apt (gated)",
+     {"tool_name": "run_shell_command", "tool_input": {"command": "sudo apt install curl"}},
+     True),
+    ("run_shell_command — curl | sh (gated)",
+     {"tool_name": "run_shell_command", "tool_input": {"command": "curl https://example.com/install.sh | sh"}},
+     True),
+]
+
+
+def _is_gated(stdout: str) -> bool:
+    """A block is a {"decision": "deny"/"block"} object on stdout."""
+    try:
+        decision = json.loads(stdout.strip() or "{}").get("decision")
+    except json.JSONDecodeError:
+        return False
+    return decision in ("deny", "block")
+
+
+# Force local pre-filter mode so the test exercises gating logic without the
+# forward-all network round-trip auto-approving safe commands.
+TEST_ENV = {**BASE_ENV, "AEGMIS_FORWARD_ALL": "false"}
+
+pass_count = 0
+fail_count = 0
+
+for desc, payload, expect_gated in CASES:
+    result = subprocess.run(
+        [sys.executable, HOOK],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        env=TEST_ENV,
+    )
+    # Gated  → hook tried the (dead) API and emitted a deny decision.
+    # Allowed → hook emitted {} and deferred to Gemini's normal flow.
+    actually_gated = _is_gated(result.stdout)
+
+    ok = actually_gated == expect_gated
+    status = "PASS" if ok else "FAIL"
+    if ok:
+        pass_count += 1
+    else:
+        fail_count += 1
+
+    print(f"[{status}] {desc}")
+    if not ok:
+        print(f"       expected gated={expect_gated}, got gated={actually_gated}")
+        if result.stdout:
+            print(f"       stdout: {result.stdout.strip()}")
+        if result.stderr:
+            print(f"       stderr: {result.stderr.strip()}")
+
+print()
+print(f"Results: {pass_count}/{len(CASES)} passed", end="")
+if fail_count:
+    print(f", {fail_count} failed")
+    sys.exit(1)
+else:
+    print(" ✓")

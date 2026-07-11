@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "BeforeTool": [
+      {
+        "matcher": "run_shell_command|write_file|replace",
+        "hooks": [
+          {
+            "name": "intrupt-approval-gate",
+            "type": "command",
+            "command": "python3 ~/.gemini/hooks/intrupt_hook.py",
+            "timeout": 630000
+          }
+        ]
+      }
+    ]
+  }
+}
