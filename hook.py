@@ -14,7 +14,7 @@ Gemini CLI hook contract (BeforeTool):
 
 This hook is purely ADDITIVE: on approve / non-gated calls it emits an empty
 JSON object and exits 0, letting Gemini CLI's own confirmation flow proceed.
-On reject / timeout / error it emits a "deny" decision (fail closed).
+On reject / timeout / error / crash it emits a "deny" decision (fail closed).
 
 Environment variables (required):
   AEGMIS_BASE_URL   Base URL of the intrupt approval API (e.g. https://api.aegmis.com)
@@ -26,16 +26,19 @@ Optional:
   AEGMIS_FORWARD_ALL     If true (default), forward every gated tool call to the
                            policy engine and let server-side policies decide
                            (unmatched calls are auto-approved). If false, use the
-                           local SHELL_GATE_PATTERNS pre-filter instead.
+                           local SHELL_GATE_PATTERNS pre-filter instead. NOTE: a few
+                           hard local gates (workspace wipe, self-protection, and
+                           AEGMIS_BLOCKED_PATHS) always apply, in BOTH modes.
   AEGMIS_TIMEOUT         Max seconds to wait for a decision. Default: 600 (10 min)
   AEGMIS_POLL_INTERVAL   Seconds between status polls. Default: 5
   AEGMIS_BYPASS_PATTERNS Comma-separated regex patterns for shell commands that
-                           skip approval (allow-list). Applied in both modes.
+                           skip approval (allow-list). Matched per command segment.
 """
 
 import json
 import os
 import re
+import shlex
 import sys
 import time
 import uuid
@@ -73,49 +76,91 @@ GATED_TOOLS = {
     if t.strip()
 }
 
+_HOME = os.path.expanduser("~")
+
 # Shell commands matching ANY of these patterns require approval.
-# Keep patterns specific to reduce interruption noise.
+# Keep patterns specific to reduce interruption noise. Evaluated per command
+# SEGMENT (a chain like `a && b | c ; d` is split on && || ; & and newlines,
+# pipelines stay intact) so a benign first command can't shield a risky one.
 SHELL_GATE_PATTERNS: list[str] = [
-    # Catastrophic deletions only — home/root/system dirs or a bare */./..  Routine
-    # and project-local deletes (rm file, rm -rf node_modules/build) pass through.
+    # Catastrophic deletions — home/root/system dirs or a bare */./..  (Project /
+    # workspace wipes are handled separately by _rm_hits_workspace, which resolves
+    # the target against cwd and so also catches ./ , "$PWD", quoted "$HOME", etc.)
     r"\brm\b[\s\S]*\s(~/?(\s|$)|\$\{?HOME\}?/?(\s|$)|/(\s|$)|/\*|/(Users|home)/[^/\s]+/?(\s|$)|/(etc|usr|var|bin|sbin|opt|System|Library|private|boot|dev|lib|sys|proc)(/|\s|$)|\*(\s|$)|\.(\s|$)|\.\.(/|\s|$))",
-    r"\bgit\s+push\b",             # any git push (including --force)
+    # ── Destructive / mass deletes beyond plain rm ─────────────────────────────
+    r"\bfind\b[\s\S]*\s-delete\b",
+    r"\bfind\b[\s\S]*-exec\s+rm\b",
+    r"\bgit\s+clean\s+-[a-z]*f",         # git clean -f / -fd / -fdx
+    r"\brsync\b[\s\S]*--delete\b",
+    r"\bshred\b",
+    r"\bunlink\b\s",
+    # ── History / repo rewrites ────────────────────────────────────────────────
     r"\bgit\s+reset\s+--hard\b",
+    r"\bgit\s+(rebase|filter-branch|filter-repo)\b",
+    r"\bgit\s+branch\s+-D\b",
+    # ── Code / data egress (exfiltration) ──────────────────────────────────────
+    r"\bgit\s+push\b",                   # any git push (including --force)
+    r"\bgit\s+remote\s+(add|set-url)\b", # re-point a remote (then push elsewhere)
+    r"\bgh\s+repo\s+create\b",           # can publish a repo (--public --push)
+    r"\bgh\s+repo\s+edit\b[\s\S]*--visibility",
+    r"\bgh\s+gist\s+create\b",           # public gist = code leak
     r"\bgh\s+pr\s+merge\b",
     r"\bgh\s+release\b",
+    r"\bcurl\b[\s\S]*(\s-T\b|--upload-file\b|\s-F\b|--form\b|--data-binary\s*@|\s-d\s*@|--data\s*@)",
+    r"\bwget\b[\s\S]*--post-file\b",
+    r"\bscp\b\s",                        # copy off-box
+    r"\brsync\b[\s\S]*\s[^\s]+@[^\s:]+:", # rsync to user@host:
+    r"\b(nc|ncat|netcat)\b\s",           # netcat pipe-out
+    # ── Publish / release / deploy ─────────────────────────────────────────────
     r"\bnpm\s+publish\b",
+    r"\b(pip|twine)\s+upload\b|\btwine\s+upload\b",
+    r"\b(cargo\s+publish|gem\s+push|poetry\s+publish)\b",
+    r"\bdocker\s+(push|login)\b",
     r"\bdeploy\b",
     r"\bkubectl\s+delete\b",
     r"\bkubectl\s+apply\b",
     r"\bterraform\s+apply\b",
     r"\bterraform\s+destroy\b",
-    r"DROP\s+TABLE",
+    # ── Database ───────────────────────────────────────────────────────────────
+    r"DROP\s+(TABLE|DATABASE|SCHEMA)",
     r"TRUNCATE\s+TABLE",
-    r"\bdd\s+if=",                 # disk operations
-    r"\bmkfs\b",
+    # ── Disk / device ──────────────────────────────────────────────────────────
+    r"\bdd\s+if=",
+    r"\b(mkfs|wipefs|fdisk)\b",
+    r">\s*/dev/(sd|nvme|disk|hd)",
+    # ── Privilege / perms ──────────────────────────────────────────────────────
     r"\bsudo\b",
-    r"\bchmod\s+[0-7]*7[0-7][0-7]\b",  # world-writable
+    r"\bchmod\s+[0-7]*7[0-7][0-7]\b",    # world-writable
     r"\bchown\b.*root",
-    r"\bcurl\b.*\|\s*(ba)?sh\b",   # pipe to shell
-    r"\bwget\b.*-O\s*-\b.*\|\s*(ba)?sh\b",
+    # ── Remote-to-shell & obfuscation (denylists can't see through these; gate) ─
+    r"\|\s*(ba|z|k)?sh\b",               # ANY pipe to a shell (curl|sh, echo|sh…)
+    r"\bbase64\b[\s\S]*(-d|-D|--decode)\b",  # decode-then-run smell
+    r"\beval\b",
+    r"\b(ba|z|k)?sh\s+-c\b",             # sh -c "…" wrapper
+    r"\bxargs\b[\s\S]*\brm\b",
+    r"\bpython[0-9.]*\b[\s\S]*-c\b[\s\S]*(rmtree|os\.remove|os\.unlink|shutil)",
+    r"\bperl\b[\s\S]*-e\b[\s\S]*unlink",
 ]
 
-# Compile once at startup
-# User-defined protected paths (AEGMIS_PROTECTED_PATHS) — also gate `rm` of each
-# listed path and anything under it, on top of the built-in catastrophic targets.
+# Compile once at startup.
+# User-defined protected paths (AEGMIS_PROTECTED_PATHS) — literal entries also get
+# a raw-command fallback pattern (regex entries are handled by _PROTECTED_REGEX).
 for _pp in os.environ.get("AEGMIS_PROTECTED_PATHS", "").split(","):
     _pp = _pp.strip()
-    if _pp and not _pp.startswith("re:"):   # literal entry -> raw-command fallback pattern
+    if _pp and not _pp.startswith("re:"):
         SHELL_GATE_PATTERNS.append(r"\brm\b[\s\S]*\s" + re.escape(_pp.rstrip("/")) + r"(/|\s|$)")
 
 _COMPILED = [re.compile(p, re.IGNORECASE) for p in SHELL_GATE_PATTERNS]
 
-# Protected paths (AEGMIS_PROTECTED_PATHS) resolved for cwd-aware matching — this
-# catches relative rm targets (./ok, ok, ../x) that literal patterns would miss.
+# Statement separators for chained commands. We DON'T split on a single pipe so
+# that pipe-to-shell patterns (curl … | sh) stay inside one segment.
+_SEG_SPLIT = re.compile(r"&&|\|\||;|&(?!&)|\n")
+
 _STATE = {"cwd": ""}
-# Each AEGMIS_PROTECTED_PATHS entry is a LITERAL dir (dir + everything under it) or,
-# when prefixed "re:", a REGEX tested against the resolved absolute rm target (anchor
-# with ^...$ to match a dir exactly; alternation / lookahead supported).
+
+# Protected paths (AEGMIS_PROTECTED_PATHS) resolved for cwd-aware matching.
+# Each entry is a LITERAL dir (dir + subtree) or, when prefixed "re:", a REGEX
+# tested against the resolved absolute rm target.
 _PROTECTED_LITERAL = []
 _PROTECTED_REGEX = []
 for _pp in os.environ.get("AEGMIS_PROTECTED_PATHS", "").split(","):
@@ -131,9 +176,8 @@ for _pp in os.environ.get("AEGMIS_PROTECTED_PATHS", "").split(","):
     else:
         _PROTECTED_LITERAL.append(os.path.normpath(os.path.expanduser(_pp.rstrip("/"))))
 
-# Hard-blocked paths (AEGMIS_BLOCKED_PATHS) — same syntax as AEGMIS_PROTECTED_PATHS
-# (literal dir + subtree, or "re:" regex), but an `rm` hitting one is DENIED locally
-# with no approval round-trip. Local mode only (mirrors the protected-path gate).
+# Hard-blocked paths (AEGMIS_BLOCKED_PATHS) — same syntax; an `rm` hitting one is
+# DENIED locally with no approval round-trip (both modes).
 _BLOCKED_LITERAL = []
 _BLOCKED_REGEX = []
 for _pp in os.environ.get("AEGMIS_BLOCKED_PATHS", "").split(","):
@@ -149,19 +193,72 @@ for _pp in os.environ.get("AEGMIS_BLOCKED_PATHS", "").split(","):
     else:
         _BLOCKED_LITERAL.append(os.path.normpath(os.path.expanduser(_pp.rstrip("/"))))
 
+# Self-protection: the gate must not let the agent quietly disarm it. Writes,
+# deletes, or edits touching these paths are always gated, regardless of
+# AEGMIS_GATED_TOOLS. (Real containment is the OS sandbox — see README — but this
+# closes the obvious "edit settings.json / .env.intrupt / hook.py" hole.)
+_SELF_PROTECT = [
+    os.path.normpath(os.path.join(_HOME, ".gemini")),
+]
+# Extra self-protect basenames matched anywhere (project-local .gemini, git hooks).
+_SELF_PROTECT_SUFFIX = (
+    os.path.join(".gemini", ""),   # any .gemini/ dir
+    os.path.join(".git", "hooks"),
+)
+_MUTATING_VERB = re.compile(
+    r"\b(rm|mv|cp|tee|truncate|dd|chmod|chown|ln|install|touch)\b|\bsed\s+-i|>\s*\S|>>\s*\S"
+)
+
+
+def _tokenize(command: str) -> list[str]:
+    """Shell-aware token split (handles quotes); falls back to whitespace split."""
+    try:
+        return shlex.split(command, posix=True)
+    except ValueError:
+        return command.split()
+
+
+def _expand(path: str, cwd: str) -> str:
+    """Expand ~, $HOME/${HOME}, $PWD/${PWD} the way the shell would."""
+    p = path
+    for var in ("${PWD}", "$PWD"):
+        p = p.replace(var, cwd or ".")
+    for var in ("${HOME}", "$HOME"):
+        p = p.replace(var, _HOME)
+    return os.path.expanduser(p)
+
+
+def _resolve(path: str, cwd: str) -> str:
+    """Resolve a path token to a normalized absolute path against cwd."""
+    p = _expand(path, cwd)
+    if not os.path.isabs(p):
+        p = os.path.join(cwd or ".", p)
+    return os.path.normpath(p).rstrip("/") or "/"
+
+
+def _path_tokens(command: str) -> list[str]:
+    """Candidate path tokens from a command (skip flags/verbs/redirection ops)."""
+    out = []
+    for tok in _tokenize(command):
+        t = tok.lstrip("<>&|")           # strip redirection glyphs (>file, 2>&1…)
+        t = t.strip("'\"")
+        if not t or t.startswith("-") or t in ("rm", "sudo", "--", "mv", "cp",
+                                               "tee", "sed", "ln", "chmod", "chown",
+                                               "install", "touch", "cat", "&&", "||", ";", "|"):
+            continue
+        out.append(t)
+    return out
+
+
+# ── Path-based gates ───────────────────────────────────────────────────────────
 
 def _rm_hits(command: str, literals: list, regexes: list) -> bool:
     """True if an rm target (resolved against cwd) matches a literal path
     (dir + subtree) or a `re:` regex (against the resolved absolute path)."""
     if (not literals and not regexes) or not re.search(r"\brm\b", command):
         return False
-    for tok in command.split():
-        t = tok.strip("'\"")
-        if not t or t in ("rm", "sudo", "--") or t.startswith("-"):
-            continue
-        t = os.path.expanduser(t)
-        cand = t if os.path.isabs(t) else os.path.normpath(os.path.join(_STATE["cwd"] or ".", t))
-        cand = os.path.normpath(cand).rstrip("/")
+    for t in _path_tokens(command):
+        cand = _resolve(t, _STATE["cwd"])
         for prot in literals:
             if cand == prot or cand.startswith(prot + "/"):
                 return True
@@ -172,18 +269,73 @@ def _rm_hits(command: str, literals: list, regexes: list) -> bool:
 
 
 def _rm_hits_protected(command: str) -> bool:
-    """True if an rm target matches a protected literal path or `re:` regex."""
     return _rm_hits(command, _PROTECTED_LITERAL, _PROTECTED_REGEX)
 
 
 def _rm_hits_blocked(command: str) -> bool:
-    """True if an rm target matches a hard-blocked literal path or `re:` regex."""
     return _rm_hits(command, _BLOCKED_LITERAL, _BLOCKED_REGEX)
 
 
-# Optional allow-list: patterns whose matching shell commands bypass approval
+def _rm_hits_workspace(command: str) -> bool:
+    """True if a delete targets the whole project — the working dir itself or any
+    ancestor of it (or filesystem root). Deleting a SUBDIR (rm -rf build) stays
+    free; wiping the project (rm -rf . / ./ / "$PWD" / .. / the cwd path) gates."""
+    cwd = _STATE["cwd"]
+    if not cwd:
+        return False
+    if not re.search(r"\b(rm|find)\b", command):
+        return False
+    cwd_n = os.path.normpath(cwd).rstrip("/") or "/"
+    for t in _path_tokens(command):
+        cand = _resolve(t, cwd)
+        if cand == "/" or cand == cwd_n or cwd_n.startswith(cand + "/"):
+            return True
+    return False
+
+
+def _hits_self_protect(command: str) -> bool:
+    """True if a mutating shell command touches the hook's own config/dirs."""
+    if not _MUTATING_VERB.search(command):
+        return False
+    for t in _path_tokens(command):
+        cand = _resolve(t, _STATE["cwd"])
+        if _path_under_self_protect(cand):
+            return True
+    return False
+
+
+def _path_under_self_protect(cand: str) -> bool:
+    for prot in _SELF_PROTECT:
+        if cand == prot or cand.startswith(prot + "/"):
+            return True
+    norm = cand.replace("\\", "/")
+    for suffix in _SELF_PROTECT_SUFFIX:
+        s = suffix.replace("\\", "/").rstrip("/")
+        if norm == s or ("/" + s + "/") in (norm + "/") or norm.endswith("/" + s):
+            return True
+    return False
+
+
+# Optional allow-list: patterns whose matching shell command segments bypass approval
 _BYPASS_RAW = os.environ.get("AEGMIS_BYPASS_PATTERNS", "")
 _BYPASS = [re.compile(p, re.IGNORECASE) for p in _BYPASS_RAW.split(",") if p.strip()]
+
+
+def _segments(command: str) -> list[str]:
+    segs = [s.strip() for s in _SEG_SPLIT.split(command) if s.strip()]
+    return segs or [command]
+
+
+def _segment_bypassed(seg: str) -> bool:
+    return any(b.search(seg) for b in _BYPASS)
+
+
+def _fully_bypassed(command: str) -> bool:
+    """True only if EVERY segment matches a bypass pattern (so a benign segment
+    can't waive a chained risky one)."""
+    if not _BYPASS:
+        return False
+    return all(_segment_bypassed(s) for s in _segments(command))
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
@@ -239,7 +391,10 @@ def _allow() -> None:
 
 
 def _block(reason: str) -> None:
-    """Deny the tool call. reason is surfaced to the agent as a tool error."""
+    """Deny the tool call. reason is surfaced to the agent as a tool error.
+
+    Gemini's BeforeTool contract signals a block via the `decision` field on
+    stdout (exit 0), not via the exit code — so every deny path routes here."""
     print(json.dumps({"decision": "deny", "reason": reason}), flush=True)
     sys.exit(0)
 
@@ -249,20 +404,31 @@ def _die(msg: str) -> None:
     _block(f"[intrupt hook error] {msg}")
 
 
+def _hard_local_gate(command: str) -> tuple[bool, str]:
+    """Local gates that ALWAYS apply, in both forward-all and local mode:
+    hard-blocked paths (denied outright), workspace wipes, and self-protection.
+    Returns (should_ask_for_approval, reason); may _block() directly for deny."""
+    if _rm_hits_blocked(command):
+        _block("Deletion of a hard-blocked path is denied "
+               "(AEGMIS_BLOCKED_PATHS) — not sent for approval.")
+    if _rm_hits_workspace(command):
+        return True, "workspace-wipe"
+    if _hits_self_protect(command):
+        return True, "self-protection (hook config)"
+    return False, ""
+
+
 def _should_gate_shell(command: str) -> tuple[bool, str]:
-    """
-    Returns (gate, matched_pattern).
-    Gate if command matches any SHELL_GATE_PATTERNS and no BYPASS pattern.
-    """
-    # Check bypass first — allow-list wins
-    for bypass in _BYPASS:
-        if bypass.search(command):
-            return False, ""
-    if _rm_hits_protected(command):
-        return True, "protected-path"
-    for pattern in _COMPILED:
-        if pattern.search(command):
-            return True, pattern.pattern
+    """Local-mode risk decision, evaluated per command segment so a benign
+    segment can't shield a risky one. Returns (gate, matched_reason)."""
+    for seg in _segments(command):
+        if _segment_bypassed(seg):
+            continue
+        if _rm_hits_protected(seg):
+            return True, "protected-path"
+        for pattern in _COMPILED:
+            if pattern.search(seg):
+                return True, pattern.pattern
     return False, ""
 
 
@@ -298,26 +464,31 @@ def main() -> None:
     tool_name  = payload.get("tool_name", "")
     tool_input = payload.get("tool_input", {}) or {}
 
-    # 2. Decide whether to gate this call
-    if tool_name not in GATED_TOOLS:
+    # 2. Decide whether to gate this call. File writes/edits touching the hook's
+    # own config are ALWAYS gated, even if the tool isn't in AEGMIS_GATED_TOOLS.
+    force_gate = False
+    if tool_name in ("write_file", "replace"):
+        fp = tool_input.get("file_path", tool_input.get("path", ""))
+        if fp and _path_under_self_protect(_resolve(str(fp), _STATE["cwd"])):
+            force_gate = True
+
+    if tool_name not in GATED_TOOLS and not force_gate:
         _allow()  # not gated — defer to normal flow immediately
 
     if tool_name == SHELL_TOOL:
         command = tool_input.get("command", "")
-        if FORWARD_ALL:
-            # Forward everything to the policy engine, but let the local
-            # allow-list still short-circuit known-safe commands to avoid a
-            # network round-trip on every `ls`/`cat`.
-            for bypass in _BYPASS:
-                if bypass.search(command):
+        # Hard local gates apply in BOTH modes (deny / always-ask).
+        hard, _hard_reason = _hard_local_gate(command)
+        if not hard:
+            if FORWARD_ALL:
+                # Forward everything to the policy engine, but let a FULLY
+                # bypassed command short-circuit to avoid a network round-trip.
+                if _fully_bypassed(command):
                     _allow()
-        else:
-            if _rm_hits_blocked(command):
-                _block("Deletion of a hard-blocked path is denied "
-                       "(AEGMIS_BLOCKED_PATHS) — not sent for approval.")
-            gate, matched = _should_gate_shell(command)
-            if not gate:
-                _allow()  # low-risk command — allow locally
+            else:
+                gate, _matched = _should_gate_shell(command)
+                if not gate:
+                    _allow()  # low-risk command — allow locally
 
     # 3. Validate config before making any API calls
     if not API_KEY:
@@ -374,4 +545,11 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        raise
+    except BaseException as exc:  # noqa: BLE001 — fail CLOSED on ANY crash
+        # An unhandled exception would exit 1; without a decision on stdout that
+        # fails OPEN in Gemini. Convert it to a blocking "deny" decision instead.
+        _block(f"[intrupt hook error] unexpected failure: {exc!r}")
